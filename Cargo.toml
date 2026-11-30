@@ -1,0 +1,20 @@
+[package]
+name = "legendaryos-core"
+version = "0.1.0"
+edition = "2021"
+description = "Natywny rdzeń std-legendaryos dla Lua 5.5 (cienkie prymitywy systemowe)"
+license = "GPL-3.0-or-later"
+
+[lib]
+name = "legendaryos_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+mlua = { version = "0.12", features = ["lua55", "module", "macros"] }
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+codegen-units = 1
