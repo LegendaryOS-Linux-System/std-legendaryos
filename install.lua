@@ -23,7 +23,7 @@
 --  Obok pliku .so oczekiwany jest opcjonalnie plik <adres>.sha256 z sumą kontrolną.
 -- ----------------------------------------------------------------------------
 local CORE_URL = "https://github.com/TWOJA-ORGANIZACJA/std-legendaryos/releases/download/v{version}/legendaryos-std.so"
-local VERSION = "0.2.0"
+local VERSION = "0.0.1"
 -- ----------------------------------------------------------------------------
 
 local MODULE = "legendaryos"
