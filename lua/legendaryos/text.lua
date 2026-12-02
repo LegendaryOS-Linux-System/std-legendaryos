@@ -86,13 +86,20 @@ function M.replace(s, from, to, max)
   return s:gsub(esc, (to:gsub("%%", "%%%%")), max)
 end
 
---- grep(tekst | lista, wzorzec, {plain=false, invert=false}) -> lista linii
+--- grep(tekst | lista, wzorzec, {plain=false, regex=false, flags="", invert=false}) -> lista linii
+-- regex=true: wyrażenie regularne (jak `grep -E`), flags np. "i"; inaczej wzorzec Lua (albo dosłownie przy plain=true).
 function M.grep(src, pat, opts)
   opts = opts or {}
   local list = type(src) == "string" and M.to_lines(src) or src
   local out = {}
+  local rx = opts.regex and require("legendaryos.re").compile(pat, opts.flags) or nil
   for _, l in ipairs(list) do
-    local hit = l:find(pat, 1, opts.plain) ~= nil
+    local hit
+    if rx then
+      hit = rx:test(l)
+    else
+      hit = l:find(pat, 1, opts.plain) ~= nil
+    end
     if hit ~= (opts.invert == true) then
       out[#out + 1] = l
     end
