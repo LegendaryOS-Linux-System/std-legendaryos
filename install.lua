@@ -22,7 +22,7 @@
 --    {luaver}  -> 5.5
 --  Obok pliku .so oczekiwany jest opcjonalnie plik <adres>.sha256 z sumą kontrolną.
 -- ----------------------------------------------------------------------------
-local CORE_URL = "https://github.com/TWOJA-ORGANIZACJA/std-legendaryos/releases/download/v{version}/legendaryos-std.so"
+local CORE_URL = "https://github.com/LegendaryOS-Linux-System/std-legendaryos/releases/download/v{version}/legendaryos-std.so"
 local VERSION = "0.0.1"
 -- ----------------------------------------------------------------------------
 
