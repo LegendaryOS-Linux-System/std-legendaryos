@@ -1,0 +1,76 @@
+return function(H)
+  local errors = require("legendaryos.errors")
+  local test, eq = H.test, H.eq
+
+  test("throw/is/try/finally", function()
+    local e = H.raises(function() errors.throw("demo", "boom", { code = 7 }) end, "demo", "boom")
+    eq(e.code, 7)
+    eq(errors.is(e), true); eq(errors.is(e, "inne"), false); eq(errors.is("tekst"), false)
+    local v, err = errors.try(function() error("x", 0) end)
+    eq(v, nil); eq(err, "x")
+    local log = {}
+    H.raises(function() errors.finally(function() error("a", 0) end, function() log[#log + 1] = "sprzątanie" end) end)
+    eq(log, { "sprzątanie" })
+  end)
+
+  test("assert zwraca wartość albo rzuca błąd z rodzajem", function()
+    eq(errors.assert(5, "k", "m"), 5)
+    local e = H.raises(function() errors.assert(false, "config", "brak klucza", { key = "x" }) end, "config", "brak klucza")
+    eq(e.key, "x")
+  end)
+
+  test("wrap dopisuje kontekst i zachowuje przyczynę", function()
+    local inner = errors.new("proc", "kod 3", { code = 3 })
+    local e = errors.wrap(inner, "budowanie")
+    eq(e.kind, "proc"); eq(e.message, "budowanie: kod 3"); eq(e.cause, inner); eq(e.code, 3)
+    eq(errors.root_cause(e), inner)
+    eq(errors.wrap("zwykły", "ctx").kind, "error")
+  end)
+
+  test("catch: handlery wg rodzaju, _ łapie resztę, brak handlera = rzuca dalej", function()
+    eq(errors.catch(function() errors.throw("a", "x") end, { a = function(e) return "A:" .. e.message end }), "A:x")
+    eq(errors.catch(function() error("zwykły", 0) end, { _ = function(e) return "reszta:" .. e end }), "reszta:zwykły")
+    eq(errors.catch(function() return "ok" end, {}), "ok")
+    H.raises(function() errors.catch(function() errors.throw("b", "x") end, { a = function() end }) end, "b")
+  end)
+
+  test("format: bez debug tylko komunikat, z debug pola, przyczyny i traceback", function()
+    local e = errors.wrap(errors.new("proc", "kod 3", { code = 3 }), "ctx", { argv = { "ls", "-l" } })
+    eq(errors.format(e, { debug = false }), "ctx: kod 3")
+    local out = errors.format(e, { debug = true, traceback = "stack traceback:\n  [C]: in ?" })
+    H.truthy(out:find("kind=proc", 1, true), "kind")
+    H.truthy(out:find("argv=ls -l", 1, true), "argv")
+    H.truthy(out:find("caused by: kod 3", 1, true), "cause")
+    H.truthy(out:find("stack traceback", 1, true), "traceback")
+  end)
+
+  test("LEGENDARY_DEBUG=1 dokłada traceback do błędów w chwili rzucenia", function()
+    local core = require("legendaryos.core")
+    local old = core.getenv("LEGENDARY_DEBUG")
+    core.setenv("LEGENDARY_DEBUG", "1")
+    local e = H.raises(function() errors.throw("demo", "x") end, "demo")
+    if old then core.setenv("LEGENDARY_DEBUG", old) else core.unsetenv("LEGENDARY_DEBUG") end
+    H.truthy(e.traceback and e.traceback:find("stack traceback", 1, true), "traceback w błędzie")
+    local e2 = H.raises(function() errors.throw("demo", "x") end, "demo")
+    eq(e2.traceback, nil)
+  end)
+
+  test("main wypisuje czysty komunikat; z LEGENDARY_DEBUG także traceback", function()
+    local proc = require("legendaryos.proc")
+    local fs = require("legendaryos.fs")
+    fs.with_tempdir(function(dir)
+      fs.write(dir .. "/s.lua", [[
+        local L = require("legendaryos")
+        L.main(function() L.throw("demo", "bum", { code = 9 }) end)
+      ]])
+      local env = { LUA_PATH = "lua/?.lua;lua/?/init.lua;;", LUA_CPATH = "build/?.so;;" }
+      local r = proc.run({ "lua5.5", dir .. "/s.lua" }, { env = env, capture = true, check = false })
+      eq(r.code, 9); eq(r.err, "s.lua: bum\n")
+      env.LEGENDARY_DEBUG = "1"
+      local r2 = proc.run({ "lua5.5", dir .. "/s.lua" }, { env = env, capture = true, check = false })
+      eq(r2.code, 9)
+      H.truthy(r2.err:find("kind=demo", 1, true), "pola błędu")
+      H.truthy(r2.err:find("stack traceback", 1, true), "traceback")
+    end)
+  end)
+end
