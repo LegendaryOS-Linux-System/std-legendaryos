@@ -136,13 +136,22 @@ local function make_spec(argv, opts)
       env[k] = (v ~= false) and tostring(v) or false
     end
   end
-  return { argv = argv, env = env, env_clear = opts.clean_env or nil, cwd = opts.cwd }
+  return { argv = argv, env = env, env_clear = opts.clean_env or nil, cwd = opts.cwd, setsid = opts.setsid or nil }
 end
 
 local MODES = { inherit = true, null = true, pipe = true }
 
 local function core_opts(opts)
   local o = { stdin = opts.stdin, stdout = opts.stdout, stderr = opts.stderr, input = opts.input }
+  if opts.timeout ~= nil then
+    if type(opts.timeout) ~= "number" or opts.timeout < 0 then
+      errors.throw("proc", "opcja timeout musi być liczbą sekund >= 0")
+    end
+    o.timeout = opts.timeout
+    o.kill_after = opts.kill_after
+    o.timeout_signal = opts.timeout_signal and signo(opts.timeout_signal) or nil
+  end
+  o.pgroup = opts.pgroup
   if opts.quiet then
     o.stdout, o.stderr = o.stdout or "null", o.stderr or "null"
   end
@@ -203,6 +212,13 @@ local function evaluate(argvs, raw, opts)
   res.code, res.signal = shown.code, shown.signal
   res.ok = failed_idx == nil
   res.failed_argv = failed_idx and argvs[failed_idx] or nil
+  if raw.timed_out then
+    -- jak timeout(1): kod 124, ale zachowujemy sygnał, którym zabito proces
+    res.timed_out = true
+    res.ok = false
+    res.code = 124
+    res.failed_argv = res.failed_argv or argvs[1]
+  end
   return res
 end
 
@@ -228,6 +244,12 @@ function M.run(cmd, opts)
     errors.throw("spawn", msg, { argv = argvs[1], errno = errno })
   end
   local res = evaluate(argvs, raw, opts)
+  if res.timed_out and opts.check ~= false then
+    errors.throw("timeout", ("polecenie przekroczyło limit czasu (%s s): %s"):format(tostring(opts.timeout), describe(res.failed_argv or res.argv)), {
+      argv = res.failed_argv or res.argv, code = 124, signal = res.signal, timeout = opts.timeout,
+      out = res.out, err = res.err, result = res,
+    })
+  end
   if not res.ok and opts.check ~= false then
     errors.throw("proc", fail_message(res), {
       argv = res.failed_argv or res.argv, code = res.code, signal = res.signal,
@@ -296,13 +318,15 @@ end
 local Child = {}
 Child.__index = Child
 
---- spawn(cmd, {stdin,stdout,stderr = "inherit"|"null"|"pipe", env, cwd}) -> Child
+--- spawn(cmd, {stdin,stdout,stderr = "inherit"|"null"|"pipe", env, cwd, pgroup, setsid}) -> Child
 function M.spawn(cmd, opts)
   opts = opts or {}
   local argv = normalize(cmd)
   io.stdout:flush()
   io.stderr:flush()
-  local h, msg, errno = core.spawn(make_spec(argv, opts), { stdin = opts.stdin, stdout = opts.stdout, stderr = opts.stderr })
+  local h, msg, errno = core.spawn(make_spec(argv, opts), {
+    stdin = opts.stdin, stdout = opts.stdout, stderr = opts.stderr, pgroup = opts.pgroup,
+  })
   if not h then
     errors.throw("spawn", msg, { argv = argv, errno = errno })
   end
@@ -376,6 +400,40 @@ function Child:read_err_all()
   return v
 end
 
+--- wait_timeout(sekundy) -> false (nadal działa) albo kod, sygnał
+function Child:wait_timeout(secs)
+  local code, signal = self.h:wait_timeout(secs)
+  if code == false then
+    return false
+  end
+  return code or (signal and 128 + signal) or 0, signal
+end
+
+--- Sygnał do całej grupy procesów (wymaga spawn z pgroup = true albo setsid = true).
+function Child:kill_group(sig)
+  local ok, msg = self.h:kill_group(sig and signo(sig) or nil)
+  if not ok then
+    errors.throw("proc", "kill_group: " .. msg, { argv = self.argv })
+  end
+end
+
+--- Czyta do n bajtów ze stderr (nil = EOF).
+function Child:read_err(n)
+  local v, msg = self.h:read_err(n)
+  if v == nil and msg then
+    errors.throw("proc", "read_err: " .. msg, { argv = self.argv })
+  end
+  return v
+end
+
+function Child:close_out()
+  self.h:close_out()
+end
+
+function Child:close_err()
+  self.h:close_err()
+end
+
 --- Iterator po liniach stdout (strumieniowo, np. `tail -f`).
 function Child:lines()
   return function()
@@ -398,6 +456,219 @@ function Child:lines()
       self.buf = self.buf .. chunk
     end
   end
+end
+
+-- ---------------------------------------------------------------- poll / wait_any / wait_all
+
+--- poll(elementy, timeout) -> lista indeksów gotowych do odczytu (bez blokowania), przerwane
+-- elementy: lista Child (stdout) albo {Child, "out"|"err"}; Pty też. timeout w sekundach (nil = bez limitu).
+function M.poll(items, timeout)
+  local raw = {}
+  for i, it in ipairs(items) do
+    local obj, which = it, "out"
+    if getmetatable(it) == nil and type(it) == "table" and it[1] ~= nil and type(it[1]) == "table" then
+      obj, which = it[1], it[2] or "out"
+    end
+    raw[i] = { obj.h, which }
+  end
+  return core.poll(raw, timeout)
+end
+
+--- wait_any(dzieci, timeout) -> indeks, kod, sygnał (pierwszy zakończony) | nil po przekroczeniu timeoutu
+function M.wait_any(children, timeout)
+  local deadline = timeout and (core.monotonic() + timeout) or nil
+  local step = 0.001
+  while true do
+    for i, c in ipairs(children) do
+      local code, sig = c:try_wait()
+      if code ~= false then
+        return i, code, sig
+      end
+    end
+    local wait = step
+    if deadline then
+      local left = deadline - core.monotonic()
+      if left <= 0 then
+        return nil
+      end
+      wait = math.min(wait, left)
+    end
+    core.poll({}, wait)
+    step = math.min(step * 2, 0.02)
+  end
+end
+
+--- wait_all(dzieci, {check=true}) -> lista {code=, signal=} w kolejności dzieci
+function M.wait_all(children, opts)
+  local out = {}
+  for i, c in ipairs(children) do
+    local code, sig = c:wait({ check = false })
+    out[i] = { code = code, signal = sig }
+  end
+  if not (opts and opts.check == false) then
+    for i, r in ipairs(out) do
+      if r.code ~= 0 then
+        errors.throw("proc", fail_message({ argv = children[i].argv, code = r.code, signal = r.signal }), {
+          argv = children[i].argv, code = r.code, signal = r.signal,
+        })
+      end
+    end
+  end
+  return out
+end
+
+-- ---------------------------------------------------------------- PTY
+
+local Pty = {}
+Pty.__index = Pty
+
+--- pty(cmd, {rows=24, cols=80, env, cwd}) -> Pty. Proces dostaje terminal sterujący (ssh, sudo, REPL-e, less...).
+function M.pty(cmd, opts)
+  opts = opts or {}
+  local argv = normalize(cmd)
+  io.stdout:flush()
+  io.stderr:flush()
+  local h, msg, errno = core.pty_spawn(make_spec(argv, opts), { rows = opts.rows, cols = opts.cols })
+  if not h then
+    errors.throw("spawn", msg, { argv = argv, errno = errno })
+  end
+  return setmetatable({ h = h, argv = argv, buf = "" }, Pty)
+end
+
+function Pty:pid()
+  return self.h:pid()
+end
+
+--- read(n, timeout) -> napis | false (timeout) | nil (koniec — proces zamknął terminal)
+function Pty:read(n, timeout)
+  if self.buf ~= "" then
+    local take = n and math.min(n, #self.buf) or #self.buf
+    local out = self.buf:sub(1, take)
+    self.buf = self.buf:sub(take + 1)
+    return out
+  end
+  local v, msg = self.h:read(n, timeout)
+  if v == nil and msg then
+    errors.throw("proc", "pty read: " .. msg, { argv = self.argv })
+  end
+  return v
+end
+
+function Pty:write(data)
+  local ok, msg = self.h:write(data)
+  if not ok then
+    errors.throw("proc", "pty write: " .. msg, { argv = self.argv })
+  end
+  return self
+end
+
+--- send("ls") == write("ls\n")
+function Pty:send(line)
+  return self:write(line .. "\n")
+end
+
+function Pty:resize(rows, cols)
+  local ok, msg = self.h:resize(rows, cols)
+  if not ok then
+    errors.throw("proc", "pty resize: " .. msg, { argv = self.argv })
+  end
+  return self
+end
+
+--- expect(wzorzec, {timeout=10, regex=false}) -> dopasowanie, tekst_przed_nim
+-- Czyta wyjście aż pojawi się wzorzec (dosłownie albo regex). Nadmiar zostaje w buforze.
+-- Błąd "timeout" po przekroczeniu czasu, błąd "proc" gdy proces zakończył wyjście bez wzorca.
+function Pty:expect(pattern, opts)
+  opts = opts or {}
+  local timeout = opts.timeout or 10
+  local deadline = core.monotonic() + timeout
+  local rx = opts.regex and require("legendaryos.re").compile(pattern, opts.flags) or nil
+  while true do
+    local s, e
+    if rx then
+      local m = rx:match(self.buf)
+      if m then s, e = m.start, m.finish end
+    else
+      s, e = self.buf:find(pattern, 1, true)
+    end
+    if s then
+      local before, matched = self.buf:sub(1, s - 1), self.buf:sub(s, e)
+      self.buf = self.buf:sub(e + 1)
+      return matched, before
+    end
+    local left = deadline - core.monotonic()
+    if left <= 0 then
+      errors.throw("timeout", ("expect: nie doczekano się '%s' w %s s"):format(tostring(pattern), tostring(timeout)), {
+        argv = self.argv, buffer = self.buf, code = 124,
+      })
+    end
+    local chunk, msg = self.h:read(4096, left)
+    if chunk == nil then
+      if msg then errors.throw("proc", "pty read: " .. msg, { argv = self.argv }) end
+      errors.throw("proc", ("expect: proces zakończył wyjście bez '%s'"):format(tostring(pattern)), { argv = self.argv, buffer = self.buf })
+    elseif chunk ~= false then
+      self.buf = self.buf .. chunk
+    end
+  end
+end
+
+--- read_all({timeout}) -> całe wyjście do końca procesu (albo do timeoutu)
+function Pty:read_all(opts)
+  local timeout = opts and opts.timeout
+  local deadline = timeout and (core.monotonic() + timeout) or nil
+  local parts = { self.buf }
+  self.buf = ""
+  while true do
+    local left = deadline and math.max(0, deadline - core.monotonic()) or nil
+    local chunk = self.h:read(4096, left)
+    if chunk == nil then break end
+    if chunk == false then break end
+    parts[#parts + 1] = chunk
+  end
+  return table.concat(parts)
+end
+
+function Pty:wait(opts)
+  local code, signal = self.h:wait()
+  local c = code or (signal and 128 + signal) or 0
+  if c ~= 0 and not (opts and opts.check == false) then
+    errors.throw("proc", fail_message({ argv = self.argv, code = c, signal = signal }), { argv = self.argv, code = c, signal = signal })
+  end
+  return c, signal
+end
+
+function Pty:try_wait()
+  local code, signal = self.h:try_wait()
+  if code == false then return false end
+  return code or (signal and 128 + signal) or 0, signal
+end
+
+function Pty:kill(sig)
+  self.h:kill(sig and signo(sig) or nil)
+end
+
+function Pty:kill_group(sig)
+  self.h:kill_group(sig and signo(sig) or nil)
+end
+
+function Pty:close()
+  self.h:close()
+end
+Pty.__close = function(p)
+  pcall(p.close, p)
+end
+
+M.Pty = Pty
+
+-- ---------------------------------------------------------------- równoległość (patrz legendaryos.pool)
+
+--- pool(opts) -> Pool; parallel(polecenia, opts) -> lista Result. Zob. lua/legendaryos/pool.lua
+function M.pool(opts)
+  return require("legendaryos.pool").new(opts)
+end
+
+function M.parallel(cmds, opts)
+  return require("legendaryos.pool").parallel(cmds, opts)
 end
 
 M.Result = Result
