@@ -20,7 +20,11 @@ pub fn clean_msg(e: &io::Error) -> String {
 }
 
 pub fn fail(e: io::Error) -> Ret {
-    Ok((LuaValue::Nil, Some(clean_msg(&e)), Some(e.raw_os_error().unwrap_or(0))))
+    Ok((
+        LuaValue::Nil,
+        Some(clean_msg(&e)),
+        Some(e.raw_os_error().unwrap_or(0)),
+    ))
 }
 
 pub fn fail_msg(msg: impl Into<String>) -> Ret {
