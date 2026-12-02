@@ -566,4 +566,279 @@ function M.walk(root, opts)
   end)
 end
 
+-- ---------------------------------------------------------------- właściciel, fifo, df
+
+local function resolve_owner(v, kind)
+  if v == nil then
+    return nil
+  end
+  local sys = require("legendaryos.sys")
+  return kind == "user" and sys.uid_of(v) or sys.gid_of(v)
+end
+
+--- chown(p, wlasciciel, grupa, {follow=true, recursive=false}); nil = bez zmiany, nazwy lub liczby.
+function M.chown(p, owner, group, opts)
+  opts = opts or {}
+  local uid, gid = resolve_owner(owner, "user"), resolve_owner(group, "group")
+  must("chown", p, core.chown(p, uid, gid, opts.follow ~= false))
+  if opts.recursive then
+    local st = core.stat(p, false)
+    if st and st.type == "dir" then
+      for sub in M.walk(p) do
+        must("chown", sub, core.chown(sub, uid, gid, false))
+      end
+    end
+  end
+  return p
+end
+
+--- mkfifo(p, mode=0644): nazwany potok.
+function M.mkfifo(p, mode)
+  must("mkfifo", p, core.mkfifo(p, mode))
+  return p
+end
+
+--- df(p) -> {total, used, free, avail, percent, inodes, inodes_free, block_size, namemax} (bajty; jak `df`)
+function M.df(p)
+  local v = must("df", p, core.statvfs(p))
+  local fr = v.frsize > 0 and v.frsize or v.bsize
+  local total, free, avail = v.blocks * fr, v.bfree * fr, v.bavail * fr
+  local used = total - free
+  return {
+    total = total, used = used, free = free, avail = avail,
+    percent = (used + avail) > 0 and used / (used + avail) * 100 or 0,
+    inodes = v.files, inodes_free = v.ffree, block_size = v.bsize, namemax = v.namemax,
+  }
+end
+
+-- ---------------------------------------------------------------- blokady (flock) i pidfile
+
+local Lock = {}
+Lock.__index = Lock
+Lock.__close = function(l)
+  l:unlock()
+end
+
+--- Zwalnia blokadę (idempotentne). Blokada znika też przy zakończeniu procesu.
+function Lock:unlock()
+  if self.h then
+    self.h:unlock()
+    self.h = nil
+    if self.remove_on_unlock then
+      pcall(M.rm_f, self.path)
+    end
+  end
+end
+
+function Lock:held()
+  return self.h ~= nil
+end
+
+--- Zastępuje zawartość pliku blokady (np. PID).
+function Lock:write(data)
+  local ok, msg = self.h:write(data)
+  if not ok then
+    errors.throw("fs", "lock write " .. self.path .. ": " .. tostring(msg), { path = self.path })
+  end
+  return self
+end
+
+--- lock(p, {shared=false, wait=true, timeout=nil}) -> Lock | nil (gdy wait=false i zajęte)
+-- Blokada doradcza (flock) na pliku p (tworzonym w razie potrzeby). Użyj z `local l <close> = fs.lock(p)`.
+-- Błąd "lock" po przekroczeniu timeoutu.
+function M.lock(p, opts)
+  opts = opts or {}
+  local deadline = opts.timeout and (core.monotonic() + opts.timeout) or nil
+  local nonblock = opts.wait == false or deadline ~= nil
+  local delay = 0.01
+  while true do
+    local h, msg, errno = core.flock(p, { shared = opts.shared, nonblock = nonblock })
+    if h then
+      return setmetatable({ h = h, path = p }, Lock)
+    end
+    if errno == EN.EWOULDBLOCK then
+      if opts.wait == false then
+        return nil
+      end
+      if deadline and core.monotonic() >= deadline then
+        errors.throw("lock", ("nie udało się założyć blokady %s w %s s"):format(p, tostring(opts.timeout)), { path = p, code = 124 })
+      end
+      core.sleep(delay)
+      delay = math.min(delay * 2, 0.1)
+    elseif errno ~= EN.EINTR then
+      errors.throw("fs", string.format("lock %s: %s", p, msg or "błąd"), { op = "lock", path = p, errno = errno })
+    end
+  end
+end
+
+--- try_lock(p, {shared=false}) -> Lock | nil
+function M.try_lock(p, opts)
+  return M.lock(p, setmetatable({ wait = false }, { __index = opts }))
+end
+
+--- with_lock(p, fn, opts): fn(lock) pod blokadą; zwolniona także po błędzie.
+function M.with_lock(p, fn, opts)
+  local l = M.lock(p, opts)
+  return errors.finally(function()
+    return fn(l)
+  end, function()
+    l:unlock()
+  end)
+end
+
+--- pidfile(p) -> Lock. Zapisuje nasz PID i trzyma blokadę (jedna instancja skryptu).
+-- Gdy inna instancja już działa: błąd "lock" z polem pid. Plik jest usuwany przy unlock().
+function M.pidfile(p)
+  local l = M.try_lock(p)
+  if not l then
+    local ok, content = pcall(M.read, p)
+    local pid = ok and tonumber(content:match("%d+")) or nil
+    errors.throw("lock", pid and ("już działa inna instancja (pid " .. pid .. ")") or "już działa inna instancja", { path = p, pid = pid })
+  end
+  l:write(tostring(core.getpid()) .. "\n")
+  l.remove_on_unlock = true
+  return l
+end
+
+-- ---------------------------------------------------------------- obserwowanie zmian (inotify)
+
+local EV = core.inotify_events
+local EVENT_NAMES = {
+  { "create", EV.create }, { "modify", EV.modify }, { "delete", EV.delete }, { "delete_self", EV.delete_self },
+  { "moved_from", EV.moved_from }, { "moved_to", EV.moved_to }, { "move_self", EV.move_self },
+  { "attrib", EV.attrib }, { "close_write", EV.close_write }, { "close_nowrite", EV.close_nowrite },
+  { "open", EV.open }, { "access", EV.access },
+}
+local EVENT_GROUPS = {
+  move = EV.moved_from | EV.moved_to | EV.move_self,
+  delete = EV.delete | EV.delete_self,
+  all = EV.create | EV.modify | EV.delete | EV.delete_self | EV.moved_from | EV.moved_to | EV.move_self | EV.attrib | EV.close_write,
+}
+
+local Watcher = {}
+Watcher.__index = Watcher
+Watcher.__close = function(w)
+  w:close()
+end
+
+local function add_watch(w, dir)
+  local wd, msg = w.ino:add(dir, w.mask | EV.create | EV.delete_self)
+  if not wd then
+    errors.throw("fs", ("watch %s: %s"):format(dir, tostring(msg)), { op = "watch", path = dir })
+  end
+  w.wds[wd] = dir
+  return wd
+end
+
+local function add_tree(w, dir)
+  add_watch(w, dir)
+  if w.recursive then
+    for sub, ty in M.walk(dir) do
+      if ty == "dir" then
+        pcall(add_watch, w, sub)
+      end
+    end
+  end
+end
+
+--- watch(sciezki, {events={"create","modify","delete","move"}, recursive=false}) -> Watcher
+-- Zdarzenia: create modify delete move attrib close_write open access (+ moved_from moved_to delete_self move_self, all).
+-- Linux (inotify). Użycie: for ev in w:events() do print(ev.path, table.concat(ev.types, ",")) end
+function M.watch(paths, opts)
+  opts = opts or {}
+  if type(paths) == "string" then
+    paths = { paths }
+  end
+  local mask = 0
+  for _, name in ipairs(opts.events or { "create", "modify", "delete", "move" }) do
+    local bit = EVENT_GROUPS[name] or EV[name]
+    if not bit then
+      errors.throw("fs", "watch: nieznane zdarzenie '" .. tostring(name) .. "'")
+    end
+    mask = mask | bit
+  end
+  local ino, msg = core.inotify_new()
+  if not ino then
+    errors.throw("fs", "watch: " .. tostring(msg), { op = "watch" })
+  end
+  local w = setmetatable({ ino = ino, wds = {}, mask = mask, queue = {}, recursive = opts.recursive }, Watcher)
+  for _, p in ipairs(paths) do
+    add_tree(w, p)
+  end
+  return w
+end
+
+local function decode_event(w, raw)
+  if raw.mask & EV.ignored ~= 0 then
+    w.wds[raw.wd] = nil
+    return nil
+  end
+  local dir = w.wds[raw.wd]
+  if not dir then
+    return nil
+  end
+  local is_dir = raw.mask & EV.isdir ~= 0
+  if w.recursive and is_dir and raw.mask & EV.create ~= 0 and raw.name then
+    pcall(add_tree, w, path.join(dir, raw.name))
+  end
+  if raw.mask & w.mask == 0 then
+    return nil
+  end
+  local types = {}
+  for _, e in ipairs(EVENT_NAMES) do
+    if raw.mask & e[2] ~= 0 and e[2] & w.mask ~= 0 then
+      types[#types + 1] = e[1]
+    end
+  end
+  return {
+    path = raw.name and path.join(dir, raw.name) or dir, dir = dir, name = raw.name,
+    types = types, is_dir = is_dir, wd = raw.wd, mask = raw.mask,
+  }
+end
+
+--- next(timeout) -> zdarzenie {path, dir, name, types, is_dir} | nil (timeout lub przerwanie sygnałem)
+function Watcher:next(timeout)
+  local deadline = timeout and (core.monotonic() + timeout) or nil
+  while true do
+    local ev = table.remove(self.queue, 1)
+    if ev then
+      return ev
+    end
+    local left = deadline and math.max(0, deadline - core.monotonic()) or nil
+    local list, msg = self.ino:read(left)
+    if not list then
+      errors.throw("fs", "watch read: " .. tostring(msg), { op = "watch" })
+    end
+    for _, raw in ipairs(list) do
+      local e = decode_event(self, raw)
+      if e then
+        self.queue[#self.queue + 1] = e
+      end
+    end
+    if #self.queue == 0 and (#list == 0 or (deadline and core.monotonic() >= deadline)) then
+      if #list == 0 and (not deadline or core.monotonic() >= deadline) then
+        return nil
+      end
+    end
+  end
+end
+
+--- events(timeout) -> iterator zdarzeń; kończy się po timeoucie/przerwaniu (bez timeoutu: do Ctrl-C).
+function Watcher:events(timeout)
+  return function()
+    return self:next(timeout)
+  end
+end
+
+function Watcher:close()
+  if self.ino then
+    for wd in pairs(self.wds) do
+      pcall(self.ino.rm, self.ino, wd)
+    end
+    self.wds = {}
+    self.ino = nil
+    collectgarbage()
+  end
+end
+
 return M
