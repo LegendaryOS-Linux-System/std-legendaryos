@@ -1,0 +1,53 @@
+return function(H)
+  local proc = require("legendaryos.proc")
+  local test, eq = H.test, H.eq
+
+  test("pty: proces widzi terminal, expect/send, wait", function()
+    local p = proc.pty({ "sh", "-c", "tty >/dev/null && echo mam-tty; read x; echo got:$x" })
+    p:expect("mam-tty", { timeout = 5 })
+    p:send("hello")
+    local m, before = p:expect("got:hello", { timeout = 5 })
+    eq(m, "got:hello"); H.truthy(before:find("hello", 1, true), "echo terminala: " .. before)
+    eq(p:wait(), 0); H.truthy(type(p:read_all()) == "string", "read_all po zakończeniu")
+    p:close()
+  end)
+
+  test("pty: expect regex, timeout i koniec wyjścia", function()
+    local p = proc.pty({ "sh", "-c", "echo wersja 12.34; sleep 30" })
+    local m = p:expect("\\d+\\.\\d+", { regex = true, timeout = 5 })
+    eq(m, "12.34")
+    local e = H.raises(function() p:expect("nigdy", { timeout = 0.2 }) end, "timeout")
+    eq(e.code, 124)
+    p:kill_group("KILL"); p:wait({ check = false }); p:close()
+    local q = proc.pty({ "echo", "koniec" })
+    q:read_all()
+    local e2 = H.raises(function() q:expect("x", { timeout = 1 }) end, "proc", "zakończył")
+    q:wait(); q:close()
+  end)
+
+  test("pty: rozmiar okna, read z timeoutem, kod wyjścia", function()
+    local p = proc.pty({ "sh", "-c", "stty size; read x; stty size" }, { rows = 10, cols = 33 })
+    p:expect("10 33", { timeout = 5 })
+    p:resize(40, 120)
+    p:send("")
+    p:expect("40 120", { timeout = 5 })
+    eq(p:wait(), 0); p:close()
+    local s = proc.pty({ "sleep", "30" })
+    eq(s:read(10, 0.1), false); eq(s:try_wait(), false)
+    s:kill("KILL"); local c, sig = s:wait({ check = false }); eq(c, 137); eq(sig, 9)
+    local f = proc.pty({ "sh", "-c", "exit 5" })
+    local err = H.raises(function() f:wait() end, "proc"); eq(err.code, 5)
+    H.raises(function() proc.pty({ "program-ktorego-nie-ma-xyz" }) end, "spawn")
+  end)
+
+  test("pty: scope z <close> zamyka terminal", function()
+    local p = proc.pty({ "cat" })
+    do
+      local q <close> = p
+      q:send("abc")
+      q:expect("abc", { timeout = 5 })
+    end
+    local c = p:wait({ check = false })
+    H.truthy(c ~= nil, "cat zakończył się po zamknięciu mastera")
+  end)
+end
