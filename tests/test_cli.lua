@@ -88,4 +88,125 @@ return function(H)
     H.truthy(h:find("Użycie: tool %[opcje%] <src> %[rest%.%.%.%]"), h)
     H.truthy(h:find("%-%-jobs <number>")); H.truthy(h:find("domyślnie: 4"))
   end)
+
+  -- ------------------------------------------------------------ rozszerzenia 0.2: prompty, postęp, uzupełnianie
+  local function fake_io(lines)
+    local i, out = 0, {}
+    local io_ = {
+      input = { read = function() i = i + 1; return lines[i] end },
+      output = { write = function(_, ...) out[#out + 1] = table.concat({ ... }) end, flush = function() end },
+    }
+    return io_, out
+  end
+
+  test("confirm: tak/nie, domyślne, ponowne pytanie, EOF", function()
+    local saved = cli.io
+    local function ask(lines, opts) cli.io = fake_io(lines); return cli.confirm("Czy?", opts) end
+    eq(ask({ "t" }), true); eq(ask({ "TAK" }), true); eq(ask({ "y" }), true); eq(ask({ "n" }), false); eq(ask({ "nie" }), false)
+    eq(ask({ "" }), false); eq(ask({ "" }, { default = true }), true); eq(ask({}, { default = true }), true); eq(ask({}), false)
+    eq(ask({ "może", "tak" }), true)
+    local io_, out = fake_io({ "x", "n" }); cli.io = io_; cli.confirm("Czy?")
+    H.truthy(out[1]:find("[t/N]", 1, true) and out[2]:find("Odpowiedz", 1, true), table.concat(out))
+    cli.io = saved
+  end)
+
+  test("input: domyślna wartość, wymagane, walidacja, EOF", function()
+    local saved = cli.io
+    local function ask(lines, opts) local io_, out = fake_io(lines); cli.io = io_; return cli.input("Port", opts), out end
+    eq(ask({ "8080" }), "8080"); eq(ask({ "" }, { default = "80" }), "80"); eq(ask({}, { default = "80" }), "80")
+    eq(ask({ "", "x" }, { required = true }), "x")
+    local v, out = ask({ "abc", "12" }, { validate = function(s) return tonumber(s) ~= nil, "to nie liczba" end })
+    eq(v, "12"); H.truthy(table.concat(out):find("to nie liczba", 1, true), "komunikat walidacji")
+    H.raises(function() ask({}) end, "input")
+    cli.io = saved
+  end)
+
+  test("select: numer, prefiks, wartości, domyślny, EOF", function()
+    local saved = cli.io
+    local function pick(lines, items, opts) local io_, out = fake_io(lines); cli.io = io_; return table.pack(cli.select("Wybierz", items or { "alfa", "beta", "gamma" }, opts)), out end
+    eq(pick({ "2" })[1], "beta"); eq(pick({ "2" })[2], 2); eq(pick({ "ga" })[1], "gamma"); eq(pick({ "9", "0", "be" })[2], 2)
+    eq(pick({ "", }, nil, { default = 3 })[1], "gamma"); eq(pick({}, nil, { default = 1 })[1], "alfa")
+    eq(pick({ "2" }, { { label = "Pierwszy", value = 10 }, { label = "Drugi", value = 20 } })[1], 20)
+    local _, out = pick({ "1" }, nil, { default = 1 })
+    H.truthy(table.concat(out):find("1) alfa  (domyślnie)", 1, true), table.concat(out))
+    local amb = pick({ "a", "alfa" }, { "alfa", "alba" }); eq(amb[1], "alfa")
+    H.raises(function() pick({}) end, "input")
+    cli.io = saved
+  end)
+
+  test("progress: render, tryb nie-tty, finish idempotentny", function()
+    local buf = {}
+    local stream = { write = function(_, ...) buf[#buf + 1] = table.concat({ ... }) end, flush = function() end }
+    local p = cli.progress({ total = 10, tty = false, stream = stream, label = "pobieranie", width = 10 })
+    p:inc(5); p:update(10)
+    eq(#buf, 0)
+    p:finish(); p:finish()
+    eq(buf, { "pobieranie [##########] 100% 10/10\n" })
+    buf = {}
+    local t = cli.progress({ total = 4, tty = true, stream = stream, width = 4 })
+    t:update(2)
+    H.truthy(buf[1]:find("\r[##--]  50% 2/4", 1, true), buf[1])
+    t:finish("gotowe"); H.truthy(buf[#buf]:find("gotowe", 1, true) and buf[#buf]:find("\n", 1, true), "finish")
+    local s = cli.progress({ tty = false, stream = stream }); s:inc(3)
+    buf = {}; s:finish(); H.truthy(buf[1]:match("^[|/%-\\] 3\n$") or buf[1]:match("%d"), buf[1])
+    do local c <close> = cli.progress({ total = 1, tty = false, stream = stream }) end
+  end)
+
+  local spec = {
+    name = "app", version = "1.0",
+    flags = { { name = "verbose", short = "v", help = "gadatliwy" }, { name = "fmt", type = "string", choices = { "json", "yaml" }, help = "format" } },
+    commands = {
+      build = { help = "buduj", flags = { { name = "jobs", short = "j", type = "number" } }, run = function() end },
+      test = { help = "testuj", run = function() end, commands = { unit = { help = "jednostkowe", run = function() end } } },
+    },
+  }
+
+  test("completion: bash zawiera polecenia, flagi i wartości", function()
+    local s = cli.completion(spec, "bash")
+    for _, frag in ipairs({ "_app_complete", "complete -o filenames -F _app_complete app", "'build test'", "'unit'", "--verbose", "--jobs", "'json yaml'" }) do
+      H.truthy(s:find(frag, 1, true), "brak: " .. frag)
+    end
+    local proc = require("legendaryos.proc")
+    local fs = require("legendaryos.fs")
+    if proc.which("bash") then
+      fs.with_tempdir(function(d)
+        fs.write(d .. "/c.bash", s)
+        local function complete(words, cword)
+          local script = ("source %s; COMP_WORDS=(%s); COMP_CWORD=%d; _app_complete; echo \"${COMPREPLY[*]}\""):format(d .. "/c.bash", words, cword)
+          return proc.capture({ "bash", "-c", script }):gsub("%s+$", "")
+        end
+        eq(complete("app ''", 1), "build test"); eq(complete("app test ''", 2), "unit"); eq(complete("app --fmt ''", 2), "json yaml")
+        eq(complete("app bu", 1), "build"); eq(complete("app build --j", 2), "--jobs")
+      end)
+    end
+  end)
+
+  test("completion: zsh i fish, nieznana powłoka", function()
+    local z = cli.completion(spec, "zsh")
+    H.truthy(z:find("#compdef app", 1, true) and z:find("_describe", 1, true) and z:find("'build:buduj'", 1, true), "zsh")
+    H.truthy(z:find("_app_test_unit", 1, true) and z:find("--fmt=[format]:string:(json yaml)", 1, true), "zsh zagnieżdżone")
+    local f = cli.completion(spec, "fish")
+    H.truthy(f:find("complete -c app -f", 1, true) and f:find("-a 'build'", 1, true) and f:find("-l fmt", 1, true), "fish")
+    local e = H.raises(function() cli.completion(spec, "csh") end, "usage"); H.truthy(e.message:find("bash, zsh, fish", 1, true), e.message)
+  end)
+
+  test("run: --completion wypisuje skrypt, można wyłączyć, help wspomina o fladze", function()
+    local old = io.stdout
+    local buf = {}
+    io.stdout = { write = function(_, ...) buf[#buf + 1] = table.concat({ ... }) end }
+    local ok, code = pcall(cli.run, spec, { "--completion", "bash" })
+    io.stdout = old
+    eq(ok, true); eq(code, 0); H.truthy(table.concat(buf):find("_app_complete", 1, true), "skrypt")
+    buf = {}; io.stdout = { write = function(_, ...) buf[#buf + 1] = table.concat({ ... }) end }
+    pcall(cli.run, spec, { "--completion=zsh" }); io.stdout = old
+    H.truthy(table.concat(buf):find("#compdef", 1, true), "zsh przez =")
+    local off = {}; for k, v in pairs(spec) do off[k] = v end; off.completion = false
+    local err = {}
+    local olderr = io.stderr
+    io.stderr = { write = function(_, ...) err[#err + 1] = table.concat({ ... }) end }
+    local ok2, code2 = pcall(cli.run, off, { "--completion", "bash" }); io.stderr = olderr
+    eq(ok2, true); H.truthy(code2 ~= 0, "wyłączone: traktowane jak nieznana flaga")
+    H.truthy(cli.help(spec, "app"):find("--completion", 1, true), "help")
+  end)
+
 end
