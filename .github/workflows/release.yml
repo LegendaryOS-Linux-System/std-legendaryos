@@ -1,0 +1,66 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: rdzeń (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-24.04,     arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Zgodność wersji taga z Cargo.toml
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          cargo_ver="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          test "$tag" = "$cargo_ver" || { echo "tag $tag != Cargo.toml $cargo_ver"; exit 1; }
+
+      - name: Budowa
+        run: cargo build --release --locked
+
+      - name: Pakowanie
+        run: |
+          out="legendaryos-core-linux-${{ matrix.arch }}-lua5.5.so"
+          cp target/release/liblegendaryos_core.so "$out"
+          sha256sum "$out" | cut -d' ' -f1 > "$out.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-${{ matrix.arch }}
+          path: legendaryos-core-linux-*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Archiwum źródeł
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          git archive --format=tar.gz --prefix="std-legendaryos-$ver/" -o "dist/std-legendaryos-$ver.tar.gz" HEAD
+
+      - name: GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*
