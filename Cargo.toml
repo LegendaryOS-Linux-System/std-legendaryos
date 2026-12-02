@@ -1,6 +1,6 @@
 [package]
 name = "legendaryos-core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Natywny rdzeń std-legendaryos dla Lua 5.5 (cienkie prymitywy systemowe)"
 license = "GPL-3.0-or-later"
@@ -9,9 +9,20 @@ license = "GPL-3.0-or-later"
 name = "legendaryos_core"
 crate-type = ["cdylib"]
 
+[features]
+# Domyślnie: moduł ładowany przez `require` z działającego interpretera `lua`.
+default = ["module"]
+module = ["mlua/module"]
+# Do `cargo test`: wbudowana Lua (bez linkowania z systemową), patrz `make rust-test`.
+vendored = ["mlua/vendored"]
+
 [dependencies]
-mlua = { version = "0.12", features = ["lua55", "module", "macros"] }
+mlua = { version = "0.12", features = ["lua55", "macros"] }
 libc = "0.2"
+regex = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+md-5 = "0.10"
 
 [profile.release]
 opt-level = 3
