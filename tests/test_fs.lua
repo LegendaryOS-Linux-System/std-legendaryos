@@ -146,4 +146,126 @@ return function(H)
     H.truthy(not fs.exists(saved))
     local t = fs.mktemp(); H.truthy(fs.is_file(t)); fs.rm(t)
   end)
+
+  -- ------------------------------------------------------------ rozszerzenia 0.2: chown, fifo, df, blokady, watch
+  test("chown: nazwa/uid, nil = bez zmiany, recursive, błędy", function()
+    fs.with_tempdir(function(d)
+      fs.write(d .. "/a", "x"); fs.mkdir(d .. "/sub"); fs.write(d .. "/sub/b", "y")
+      local uid, gid = fs.stat(d .. "/a").uid, fs.stat(d .. "/a").gid
+      eq(fs.chown(d .. "/a", uid, nil), d .. "/a")
+      eq(fs.stat(d .. "/a").uid, uid); eq(fs.stat(d .. "/a").gid, gid)
+      fs.chown(d .. "/a", "root", "root", { follow = false })
+      fs.chown(d, nil, gid, { recursive = true })
+      eq(fs.stat(d .. "/sub/b").gid, gid)
+      H.raises(function() fs.chown(d .. "/brak", uid) end, "fs")
+      H.raises(function() fs.chown(d .. "/a", "nie-ma-takiego-usera-xyz") end, "sys")
+    end)
+  end)
+
+  test("mkfifo i df", function()
+    fs.with_tempdir(function(d)
+      fs.mkfifo(d .. "/f", tonumber("600", 8))
+      eq(fs.stat(d .. "/f").type, "fifo")
+      H.raises(function() fs.mkfifo(d .. "/f") end, "fs")
+      local df = fs.df(d)
+      H.truthy(df.total > 0 and df.used + df.free == df.total and df.avail <= df.free, "spójność df")
+      H.truthy(df.percent >= 0 and df.percent <= 100, "percent"); H.truthy(df.inodes > 0 and df.namemax > 0, "inody")
+      H.raises(function() fs.df(d .. "/brak") end, "fs")
+    end)
+  end)
+
+  test("lock: wyłączność, shared, try_lock, timeout, with_lock, <close>", function()
+    fs.with_tempdir(function(d)
+      local p = d .. "/x.lock"
+      local l = fs.lock(p)
+      eq(l:held(), true); eq(fs.try_lock(p), nil)
+      local e = H.raises(function() fs.lock(p, { timeout = 0.15 }) end, "lock", "nie udało się"); eq(e.code, 124)
+      l:unlock(); l:unlock(); eq(l:held(), false)
+      local a = fs.try_lock(p, { shared = true }); local b = fs.try_lock(p, { shared = true })
+      H.truthy(a and b, "dwie blokady shared")
+      eq(fs.try_lock(p), nil); a:unlock(); b:unlock()
+      eq(fs.with_lock(p, function(lk) eq(fs.try_lock(p), nil); return "wynik" end), "wynik")
+      local free = fs.try_lock(p); H.truthy(free, "zwolniona po with_lock"); free:unlock()
+      H.raises(function() fs.with_lock(p, function() error("bum", 0) end) end)
+      local again = fs.try_lock(p); H.truthy(again, "zwolniona po błędzie"); again:unlock()
+      do
+        local c <close> = fs.lock(p)
+        eq(fs.try_lock(p), nil)
+      end
+      local after = fs.try_lock(p); H.truthy(after, "zwolniona po <close>")
+      -- blokada między procesami
+      local proc = require("legendaryos.proc")
+      local child = proc.spawn({ "sh", "-c", "exec 9>" .. p .. "; flock -n 9 && sleep 1" })
+      local core_sleep = require("legendaryos.core").sleep
+      after:unlock(); core_sleep(0.3)
+      eq(fs.try_lock(p), nil)
+      child:kill("KILL"); child:wait({ check = false })
+    end)
+  end)
+
+  test("pidfile: jedna instancja, treść = pid, sprzątanie", function()
+    fs.with_tempdir(function(d)
+      local core = require("legendaryos.core")
+      local pf = fs.pidfile(d .. "/app.pid")
+      eq(tonumber(fs.read(d .. "/app.pid")), core.getpid())
+      local e = H.raises(function() fs.pidfile(d .. "/app.pid") end, "lock", "już działa")
+      eq(e.pid, core.getpid())
+      pf:unlock()
+      eq(fs.exists(d .. "/app.pid"), false)
+      local again = fs.pidfile(d .. "/app.pid"); again:unlock()
+    end)
+  end)
+
+  test("watch: create/modify/delete/move, filtrowanie, timeout", function()
+    fs.with_tempdir(function(d)
+      local w = fs.watch(d, { events = { "create", "modify", "delete", "move" } })
+      eq(w:next(0.1), nil)
+      fs.write(d .. "/a.txt", "x")
+      local got = {}
+      for _ = 1, 3 do
+        local ev = w:next(0.5)
+        if not ev then break end
+        eq(ev.dir, d); eq(ev.name, "a.txt"); eq(ev.path, d .. "/a.txt"); eq(ev.is_dir, false)
+        got[#got + 1] = table.concat(ev.types, ",")
+      end
+      H.truthy(got[1] == "create", "pierwsze: " .. tostring(got[1]))
+      local mods = 0
+      for _, g in ipairs(got) do if g == "modify" then mods = mods + 1 end end
+      H.truthy(mods >= 1, "modify")
+      fs.mv(d .. "/a.txt", d .. "/b.txt")
+      local types = {}
+      for _ = 1, 2 do local ev = w:next(0.5); if ev then types[#types + 1] = ev.types[1] .. ":" .. ev.name end end
+      eq(types, { "moved_from:a.txt", "moved_to:b.txt" })
+      fs.rm(d .. "/b.txt")
+      local ev = w:next(0.5); eq(ev.types, { "delete" }); eq(ev.name, "b.txt")
+      w:close(); w:close()
+    end)
+    fs.with_tempdir(function(d)
+      local w = fs.watch(d, { events = { "delete" } })
+      fs.write(d .. "/x", "1"); fs.rm(d .. "/x")
+      local ev = w:next(1); eq(ev.types, { "delete" })
+      H.raises(function() fs.watch(d, { events = { "nie-ma" } }) end, "fs")
+      H.raises(function() fs.watch(d .. "/brak") end, "fs")
+      w:close()
+    end)
+  end)
+
+  test("watch recursive: nowe podkatalogi są obserwowane, events() iteruje", function()
+    fs.with_tempdir(function(d)
+      fs.mkdir(d .. "/pre")
+      local w = fs.watch({ d }, { recursive = true, events = { "create" } })
+      fs.write(d .. "/pre/x", "1")
+      eq(w:next(0.5).path, d .. "/pre/x")
+      fs.mkdir(d .. "/nowy")
+      local ev = w:next(0.5); eq(ev.path, d .. "/nowy"); eq(ev.is_dir, true)
+      fs.write(d .. "/nowy/y", "1")
+      eq(w:next(0.5).path, d .. "/nowy/y")
+      fs.write(d .. "/z", "1")
+      local seen = {}
+      for e in w:events(0.2) do seen[#seen + 1] = e.name end
+      eq(seen, { "z" })
+      w:close()
+    end)
+  end)
+
 end
