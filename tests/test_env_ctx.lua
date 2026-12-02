@@ -1,6 +1,7 @@
 return function(H)
   local env = require("legendaryos.env")
   local ctx = require("legendaryos.ctx")
+  local errors = require("legendaryos.errors")
   local fs = require("legendaryos.fs")
   local proc = require("legendaryos.proc")
   local test, eq = H.test, H.eq
@@ -80,4 +81,43 @@ return function(H)
     r = run_script('L.main(function() L.fs.read("/nie/ma") end)')
     eq(r.code, 1); H.truthy(r.err:find("No such file"))
   end)
+
+  -- ------------------------------------------------------------ rozszerzenia 0.2: retry
+  test("retry: ponawia do skutku, przekazuje numer próby i wyniki", function()
+    local calls = 0
+    local a, b = ctx.retry(function(n) calls = calls + 1; if n < 3 then error("zle " .. n, 0) end return "ok", n end, { delay = 0.001, tries = 5 })
+    eq(a, "ok"); eq(b, 3); eq(calls, 3)
+  end)
+
+  test("retry: po ostatniej próbie rzuca ostatni błąd; backoff i on_retry", function()
+    local waits, errs = {}, {}
+    local e = H.raises(function()
+      ctx.retry(function(n) error("próba " .. n, 0) end, {
+        tries = 4, delay = 1, backoff = 3, max_delay = 5,
+        sleep = function(s) waits[#waits + 1] = s end,
+        on_retry = function(err, n, w) errs[#errs + 1] = n .. ":" .. tostring(err) end,
+      })
+    end)
+    eq(e, "próba 4"); eq(waits, { 1, 3, 5 }); eq(errs, { "1:próba 1", "2:próba 2", "3:próba 3" })
+  end)
+
+  test("retry: retry_if, błędy exit i przerwanie snu nie są ponawiane, jitter", function()
+    local calls = 0
+    local e = H.raises(function()
+      ctx.retry(function() calls = calls + 1; errors.throw("fatal", "nie ponawiaj") end,
+        { tries = 5, delay = 0, retry_if = function(err) return err.kind ~= "fatal" end })
+    end, "fatal")
+    eq(calls, 1)
+    calls = 0
+    H.raises(function() ctx.retry(function() calls = calls + 1; errors.throw("exit", "koniec", { code = 3 }) end, { tries = 5, delay = 0 }) end, "exit")
+    eq(calls, 1)
+    calls = 0
+    H.raises(function() ctx.retry(function() calls = calls + 1; error("x", 0) end, { tries = 5, sleep = function() return false end }) end)
+    eq(calls, 1)
+    local w = {}
+    H.raises(function() ctx.retry(function() error("x", 0) end, { tries = 3, delay = 1, jitter = 0.5, sleep = function(s) w[#w + 1] = s end }) end)
+    H.truthy(w[1] >= 0.5 and w[1] <= 1.5 and w[2] >= 1 and w[2] <= 3, "jitter: " .. w[1] .. ", " .. w[2])
+    eq(ctx.retry(function() return 7 end), 7)
+  end)
+
 end
