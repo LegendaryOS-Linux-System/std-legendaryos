@@ -66,6 +66,46 @@ function M.closer(fn)
   return setmetatable({}, { __close = function() fn() end })
 end
 
+--- retry(fn, opts) -> wyniki fn. Ponawia fn(próba) po błędzie.
+-- opts: tries=3, delay=1 (s), backoff=2 (mnożnik), max_delay, jitter=0 (0..1, losowe rozrzucenie opóźnienia),
+--       retry_if=function(err, próba) -> bool (domyślnie ponawia wszystko), on_retry=function(err, próba, opóźnienie).
+-- Błędów "exit" i przerwania (Ctrl-C) nigdy nie ponawia; po ostatniej próbie rzuca ostatni błąd.
+function M.retry(fn, opts)
+  opts = opts or {}
+  local tries = opts.tries or 3
+  local delay = opts.delay or 1
+  local backoff = opts.backoff or 2
+  local jitter = opts.jitter or 0
+  local sleep = opts.sleep or require("legendaryos.sig").sleep
+  local attempt = 0
+  while true do
+    attempt = attempt + 1
+    local r = table.pack(pcall(fn, attempt))
+    if r[1] then
+      return table.unpack(r, 2, r.n)
+    end
+    local err = r[2]
+    local interrupted = type(err) == "string" and err:find("interrupted!", 1, true)
+    if errors.is(err, "exit") or interrupted or attempt >= tries or (opts.retry_if and not opts.retry_if(err, attempt)) then
+      error(err, 0)
+    end
+    local wait = delay
+    if jitter > 0 then
+      wait = wait * (1 + (math.random() * 2 - 1) * jitter)
+    end
+    if opts.on_retry then
+      opts.on_retry(err, attempt, wait)
+    end
+    if sleep(wait) == false then
+      error(err, 0) -- sen przerwany sygnałem: nie ponawiaj
+    end
+    delay = delay * backoff
+    if opts.max_delay then
+      delay = math.min(delay, opts.max_delay)
+    end
+  end
+end
+
 --- exit(kod): kończy skrypt PO wykonaniu sprzątania (rzuca specjalny błąd łapany przez main).
 function M.exit(code)
   errors.throw("exit", "exit " .. tostring(code or 0), { code = code or 0 })
@@ -84,7 +124,7 @@ function M.main(fn)
   for i = 1, #(arg or {}) do
     args[i] = arg[i]
   end
-  local debug_on = core.getenv("LEGENDARY_DEBUG") ~= nil
+  local debug_on = errors.debug_enabled()
   local ok, res = xpcall(fn, function(e)
     if debug_on then
       return { e = e, tb = debug.traceback("", 2) }
@@ -105,11 +145,7 @@ function M.main(fn)
       io.stderr:write("\n")
       code = 130
     else
-      local msg = tostring(e)
-      io.stderr:write(progname(), ": ", msg, "\n")
-      if res.tb then
-        io.stderr:write(res.tb, "\n")
-      end
+      io.stderr:write(progname(), ": ", errors.format(e, { traceback = res.tb }), "\n")
       code = (errors.is(e) and type(e.code) == "number" and e.code ~= 0) and e.code or 1
     end
   end
